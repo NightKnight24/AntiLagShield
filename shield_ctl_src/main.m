@@ -1231,25 +1231,57 @@ static int cmd_run_hud(NSString *mode) {
     return 0;
 }
 
+static bool is_daemon_loaded(void) {
+    const char *launchctl_bin = resolve_tool("/var/jb/bin/launchctl", "/var/jb/usr/bin/launchctl", "/bin/launchctl");
+    if (!launchctl_bin) return false;
+
+    int code = 0;
+    run_exec_capture(launchctl_bin, @[@"print", @"system/com.nightknight.antilagshield"], &code);
+    if (code == 0) return true;
+    if (code == 113) return false;
+
+    int listCode = 0;
+    run_exec_capture(launchctl_bin, @[@"list", @"com.nightknight.antilagshield"], &listCode);
+    return (listCode == 0);
+}
+
 static int cmd_daemon(NSString *sub, NSString *modeArg) {
     NSString *plistPath = launch_daemon_plist_path();
     NSFileManager *fm = [NSFileManager defaultManager];
 
     if ([sub isEqualToString:@"status"] || sub.length == 0) {
-        BOOL exists = [fm fileExistsAtPath:plistPath];
-        printf("%s\n", exists ? "DAEMON_ACTIVE" : "DAEMON_INACTIVE");
+        BOOL loaded = is_daemon_loaded();
+        if (!loaded && [fm fileExistsAtPath:plistPath]) {
+            fprintf(stderr, "WARNING:LaunchDaemon plist exists at %s but job is not loaded in launchd\n", plistPath.UTF8String);
+        }
+        printf("%s\n", loaded ? "DAEMON_ACTIVE" : "DAEMON_INACTIVE");
         return 0;
     }
 
     if ([sub isEqualToString:@"enable"]) {
         NSString *mode = ([modeArg isEqualToString:@"gaming"]) ? @"gaming" : @"streaming";
         NSString *ctlPath = [jb_prefix() stringByAppendingString:@"/usr/bin/shield_ctl"];
-        if (![fm fileExistsAtPath:ctlPath]) {
+        if (access(ctlPath.UTF8String, X_OK) != 0) {
             ctlPath = @"/usr/bin/shield_ctl";
+        }
+        if (access(ctlPath.UTF8String, X_OK) != 0) {
+            fprintf(stderr, "ERROR:Executable shield_ctl not found for LaunchDaemon\n");
+            return 1;
+        }
+
+        const char *launchctl_bin = resolve_tool("/var/jb/bin/launchctl", "/var/jb/usr/bin/launchctl", "/bin/launchctl");
+        if (!launchctl_bin) {
+            fprintf(stderr, "ERROR:launchctl binary not found\n");
+            return 1;
         }
 
         NSString *dir = [plistPath stringByDeletingLastPathComponent];
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        if (is_daemon_loaded()) {
+            int preUnloadCode = 0;
+            run_exec_capture(launchctl_bin, @[@"unload", @"-w", plistPath], &preUnloadCode);
+        }
 
         NSDictionary *daemonPlist = @{
             @"Label": @"com.nightknight.antilagshield",
@@ -1264,22 +1296,24 @@ static int cmd_daemon(NSString *sub, NSString *modeArg) {
             fprintf(stderr, "ERROR:Unable to write LaunchDaemon plist at %s\n", plistPath.UTF8String);
             return 1;
         }
-        chown(plistPath.UTF8String, 0, 0);
-        chmod(plistPath.UTF8String, 0644);
+        if (chown(plistPath.UTF8String, 0, 0) != 0 || chmod(plistPath.UTF8String, 0644) != 0) {
+            fprintf(stderr, "ERROR:Failed to set ownership/permissions on LaunchDaemon plist (errno=%d)\n", errno);
+            [fm removeItemAtPath:plistPath error:nil];
+            return 1;
+        }
 
-        const char *launchctl_bin = resolve_tool("/var/jb/bin/launchctl", "/var/jb/usr/bin/launchctl", "/bin/launchctl");
-        if (launchctl_bin) {
-            int code = 0;
-            run_exec_capture(launchctl_bin, @[@"unload", plistPath], &code);
-            run_exec_capture(launchctl_bin, @[@"load", @"-w", plistPath], &code);
+        int loadCode = 0;
+        run_exec_capture(launchctl_bin, @[@"load", @"-w", plistPath], &loadCode);
+        if (loadCode != 0 || !is_daemon_loaded()) {
+            fprintf(stderr, "ERROR:launchctl load failed for %s (exit=%d)\n", plistPath.UTF8String, loadCode);
+            [fm removeItemAtPath:plistPath error:nil];
+            return 1;
         }
 
         int applied = 0, total = 0;
         if (!apply_optimizations(mode, &applied, &total, NULL)) {
-            if (launchctl_bin && [fm fileExistsAtPath:plistPath]) {
-                int ucode = 0;
-                run_exec_capture(launchctl_bin, @[@"unload", @"-w", plistPath], &ucode);
-            }
+            int ucode = 0;
+            run_exec_capture(launchctl_bin, @[@"unload", @"-w", plistPath], &ucode);
             [fm removeItemAtPath:plistPath error:nil];
             notify_post(kStateChangedNotify);
             fprintf(stderr, "ERROR:Failed to apply kernel sysctls; daemon plist removed\n");
@@ -1292,9 +1326,17 @@ static int cmd_daemon(NSString *sub, NSString *modeArg) {
 
     if ([sub isEqualToString:@"disable"]) {
         const char *launchctl_bin = resolve_tool("/var/jb/bin/launchctl", "/var/jb/usr/bin/launchctl", "/bin/launchctl");
-        if (launchctl_bin && [fm fileExistsAtPath:plistPath]) {
+        if (!launchctl_bin) {
+            fprintf(stderr, "ERROR:launchctl binary not found\n");
+            return 1;
+        }
+        if ([fm fileExistsAtPath:plistPath] || is_daemon_loaded()) {
             int code = 0;
             run_exec_capture(launchctl_bin, @[@"unload", @"-w", plistPath], &code);
+            if (code != 0 && is_daemon_loaded()) {
+                fprintf(stderr, "ERROR:Failed to unload LaunchDaemon (exit=%d); plist preserved\n", code);
+                return 1;
+            }
         }
         [fm removeItemAtPath:plistPath error:nil];
         notify_post(kStateChangedNotify);
@@ -1423,7 +1465,7 @@ int main(int argc, char *argv[]) {
             NSString *mode = read_active_mode(&active);
             if ([arg2 isEqualToString:@"--detail"]) {
                 GatewayInfo gw = resolve_gateway();
-                BOOL bootDaemon = [[NSFileManager defaultManager] fileExistsAtPath:launch_daemon_plist_path()];
+                BOOL bootDaemon = is_daemon_loaded();
                 NSDictionary *prefs = load_prefs();
                 BOOL bannerEnabled = safe_plist_bool(prefs, @"BannerEnabled", YES);
                 printf("STATE=%s\n", active ? [NSString stringWithFormat:@"ACTIVE:%@", mode].UTF8String : "INACTIVE");
