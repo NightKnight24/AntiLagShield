@@ -66,19 +66,93 @@ static const char *resolve_tool(const char *rel1, const char *rel2, const char *
  * On rootless jailbreaks (/private/preboot mounted nosuid), we re-spawn once
  * into the system root persona via com.apple.private.persona-mgmt.
  */
+static bool get_parent_process_name(char *outBuf, size_t cap) {
+    if (!outBuf || cap == 0) return false;
+    outBuf[0] = '\0';
+    pid_t ppid = getppid();
+    if (ppid <= 0) return false;
+
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, ppid};
+    struct kinfo_proc kp;
+    memset(&kp, 0, sizeof(kp));
+    size_t len = sizeof(kp);
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len < sizeof(kp)) {
+        return false;
+    }
+    strlcpy(outBuf, kp.kp_proc.p_comm, cap);
+    return (outBuf[0] != '\0');
+}
+
+static bool is_caller_allowed(char *deniedComm, size_t cap) {
+    if (deniedComm && cap > 0) deniedComm[0] = '\0';
+
+    /* Already running with real UID 0 (sudo, launchd, root SSH). */
+    if (getuid() == 0) {
+        return true;
+    }
+
+    char comm[MAXCOMLEN + 1] = {0};
+    if (!get_parent_process_name(comm, sizeof(comm))) {
+        if (deniedComm && cap > 0) strlcpy(deniedComm, "unknown", cap);
+        return false;
+    }
+
+    /* Internal persona re-exec child spawned by ensure_root(). */
+    if (geteuid() == 0 && getenv("SHIELD_PERSONA_ELEVATED") != NULL && strcmp(comm, "shield_ctl") == 0) {
+        return true;
+    }
+
+    static const char *const kAllowedCallers[] = {
+        "AntiLagShield",
+        "SpringBoard",
+        "backboardd"
+    };
+    for (size_t i = 0; i < sizeof(kAllowedCallers) / sizeof(kAllowedCallers[0]); i++) {
+        if (strcmp(comm, kAllowedCallers[i]) == 0) {
+            return true;
+        }
+    }
+
+    if (deniedComm && cap > 0) {
+        strlcpy(deniedComm, comm, cap);
+    }
+    return false;
+}
+
+static bool drop_privileges_to_mobile(void) {
+    if (geteuid() != 0) {
+        return true;
+    }
+    if (setegid(501) != 0) {
+        fprintf(stderr, "ERROR:Failed to drop group privileges to mobile (errno=%d)\n", errno);
+        return false;
+    }
+    if (seteuid(501) != 0) {
+        fprintf(stderr, "ERROR:Failed to drop user privileges to mobile (errno=%d)\n", errno);
+        return false;
+    }
+    return (geteuid() == 501 && getegid() == 501);
+}
+
 static bool ensure_root(char *argv[]) {
     if (geteuid() == 0) {
-        setuid(0);
-        setgid(0);
+        if (setgid(0) != 0 || setuid(0) != 0) {
+            fprintf(stderr, "ERROR:Failed to normalize root UID/GID (errno=%d)\n", errno);
+            return false;
+        }
         return true;
     }
 
     if (setuid(0) == 0 && geteuid() == 0) {
-        setgid(0);
+        if (setgid(0) != 0) {
+            fprintf(stderr, "ERROR:Failed to set root GID (errno=%d)\n", errno);
+            return false;
+        }
         return true;
     }
 
     if (getenv("SHIELD_PERSONA_ELEVATED") != NULL) {
+        fprintf(stderr, "ERROR:Persona elevation failed to acquire root\n");
         return false;
     }
 
@@ -92,13 +166,17 @@ static bool ensure_root(char *argv[]) {
 
     posix_spawnattr_t attr;
     if (posix_spawnattr_init(&attr) != 0) {
+        fprintf(stderr, "ERROR:posix_spawnattr_init failed (errno=%d)\n", errno);
         return false;
     }
 
-    int r = posix_spawnattr_set_persona_np(&attr, 99, POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE);
-    if (r == 0) {
-        posix_spawnattr_set_persona_uid_np(&attr, 0);
-        posix_spawnattr_set_persona_gid_np(&attr, 0);
+    int r1 = posix_spawnattr_set_persona_np(&attr, 99, POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE);
+    int r2 = (r1 == 0) ? posix_spawnattr_set_persona_uid_np(&attr, 0) : r1;
+    int r3 = (r2 == 0) ? posix_spawnattr_set_persona_gid_np(&attr, 0) : r2;
+    if (r1 != 0 || r2 != 0 || r3 != 0) {
+        posix_spawnattr_destroy(&attr);
+        fprintf(stderr, "ERROR:Failed to configure root persona spawn attributes (err=%d)\n", r3);
+        return false;
     }
 
     setenv("SHIELD_PERSONA_ELEVATED", "1", 1);
@@ -108,6 +186,7 @@ static bool ensure_root(char *argv[]) {
     posix_spawnattr_destroy(&attr);
 
     if (spawn_err != 0) {
+        fprintf(stderr, "ERROR:Persona posix_spawn failed (err=%d)\n", spawn_err);
         return false;
     }
 
@@ -653,9 +732,8 @@ static int cmd_turbo(NSString *sub) {
      * Accessibility preferences live in mobile's user domain (UID 501).
      * Drop effective UID to mobile if invoked as root so SpringBoard sees the update.
      */
-    if (geteuid() == 0) {
-        setegid(501);
-        seteuid(501);
+    if (!drop_privileges_to_mobile()) {
+        return 1;
     }
 
     void *handle = dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
@@ -1035,7 +1113,13 @@ int main(int argc, char *argv[]) {
             return cmd_daemon(@"status", nil);
         }
 
-        /* Privileged commands require UID 0 */
+        /* Privileged commands require an allow-listed caller (or UID 0) and UID 0 elevation */
+        char deniedComm[MAXCOMLEN + 1] = {0};
+        if (!is_caller_allowed(deniedComm, sizeof(deniedComm))) {
+            fprintf(stderr, "ERROR:Caller '%s' is not allowed to invoke privileged shield_ctl commands (use sudo in a terminal or invoke from AntiLagShield/SpringBoard)\n", deniedComm);
+            return 1;
+        }
+
         if (!ensure_root(argv)) {
             fprintf(stderr, "ERROR:Unable to acquire root privileges (euid=%u)\n", (unsigned)geteuid());
             return 1;
@@ -1054,6 +1138,9 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "ERROR:Kernel sysctl tuning failed (%d/%d applied)\n", applied, total);
                 return 1;
             }
+            if (!drop_privileges_to_mobile()) {
+                return 1;
+            }
             write_state(true, mode);
             printf("SHIELD_STARTED:%s:%d/%d:ARP=%d\n", mode.UTF8String, applied, total, gw.arp_permanent ? 1 : 0);
             return 0;
@@ -1063,6 +1150,9 @@ int main(int argc, char *argv[]) {
             ([action isEqualToString:@"start"] && [arg2 isEqualToString:@"normal"])) {
             if (!revert_optimizations()) {
                 fprintf(stderr, "ERROR:Failed to restore kernel sysctls\n");
+                return 1;
+            }
+            if (!drop_privileges_to_mobile()) {
                 return 1;
             }
             write_state(false, @"off");

@@ -29,13 +29,24 @@ echo ""
 printf "Select [1-7]: "
 read -r choice
 
+run_priv() {
+    if [ "$(id -u)" -eq 0 ]; then
+        exec "$CTL" "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        exec sudo "$CTL" "$@"
+    else
+        echo "Error: Privileged commands require root (run with sudo)." >&2
+        exit 1
+    fi
+}
+
 case "$choice" in
-    1) exec "$CTL" run streaming ;;
-    2) exec "$CTL" run gaming ;;
-    3) exec "$CTL" start streaming ;;
-    4) exec "$CTL" start gaming ;;
-    5) exec "$CTL" stop ;;
-    6) exec "$CTL" clean ;;
+    1) run_priv run streaming ;;
+    2) run_priv run gaming ;;
+    3) run_priv start streaming ;;
+    4) run_priv start gaming ;;
+    5) run_priv stop ;;
+    6) run_priv clean ;;
     7)
         if [ "$("$CTL" turbo status)" = "TURBO_ACTIVE" ]; then
             exec "$CTL" turbo disable

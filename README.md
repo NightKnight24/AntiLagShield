@@ -95,6 +95,11 @@ Compiled with universal 64-bit arm64 architecture (`minos 12.0`):
 
 The suite includes the standalone `/var/jb/usr/bin/shield_ctl` controller:
 
+### 🔒 Security & Trust Model
+* `shield_ctl` elevates to root (`uid=0`) to modify XNU sysctls, lock ARP entries, adjust process priorities, and clean caches.
+* Privileged commands (`start`, `stop`, `purge`, `clean`, `daemon`, `run`, `check-root`) enforce a parent-process allow-list (`AntiLagShield`, `SpringBoard`, `backboardd`) when invoked by `mobile`, and otherwise require real root (`sudo` / LaunchDaemon).
+* On a jailbroken device, shipping a setuid/persona-elevated helper is still a deliberate trust trade-off. If you prefer CLI-only execution with no setuid/auto-elevation exposure, run `chmod 0755 /var/jb/usr/bin/shield_ctl` and invoke `shield_ctl` via `sudo` in a terminal.
+
 ```bash
 # Check current active mode
 shield_ctl status
