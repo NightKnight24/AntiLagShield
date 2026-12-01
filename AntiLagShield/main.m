@@ -22,6 +22,36 @@ static NSString *const kTurboSnapshotPath = @"/var/mobile/Library/Caches/com.nig
 typedef void (*AXSetBoolFn)(BOOL);
 typedef BOOL (*AXGetBoolFn)(void);
 
+static const char *shield_ctl_bin(void);
+static NSString *run_exec_capture(const char *bin, NSArray<NSString *> *args, int *outExitCode);
+
+static BOOL verify_turbo_values(AXGetBoolFn getMotion, AXGetBoolFn getContrast, BOOL expectMotion, BOOL expectContrast) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (getMotion() == expectMotion && getContrast() == expectContrast) {
+            return YES;
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.03, false);
+    }
+
+    const char *ctl = shield_ctl_bin();
+    if (!ctl || access(ctl, X_OK) != 0) {
+        return NO;
+    }
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int code = 0;
+        NSString *out = run_exec_capture(ctl, @[@"turbo", @"status-raw"], &code);
+        int m = -1, c = -1;
+        if (code == 0 && out.length > 0 && sscanf(out.UTF8String, "MOTION=%d CONTRAST=%d", &m, &c) == 2) {
+            if ((m != 0) == expectMotion && (c != 0) == expectContrast) {
+                return YES;
+            }
+        }
+        usleep(30000);
+    }
+    return NO;
+}
+
 static BOOL set_turbo_ui(BOOL enabled) {
     void *handle = dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
     if (!handle) return NO;
@@ -48,7 +78,7 @@ static BOOL set_turbo_ui(BOOL enabled) {
         }
         setMotion(YES);
         setContrast(YES);
-        BOOL ok = (getMotion() == YES && getContrast() == YES);
+        BOOL ok = verify_turbo_values(getMotion, getContrast, YES, YES);
         dlclose(handle);
         return ok;
     } else {
@@ -61,7 +91,7 @@ static BOOL set_turbo_ui(BOOL enabled) {
         }
         setMotion(targetMotion);
         setContrast(targetContrast);
-        BOOL ok = (getMotion() == targetMotion && getContrast() == targetContrast);
+        BOOL ok = verify_turbo_values(getMotion, getContrast, targetMotion, targetContrast);
         dlclose(handle);
         if (ok) {
             [[NSFileManager defaultManager] removeItemAtPath:kTurboSnapshotPath error:nil];

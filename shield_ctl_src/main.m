@@ -1033,6 +1033,36 @@ static int cmd_clean(void) {
     return 0;
 }
 
+typedef void (*AXSetBoolFn)(BOOL);
+typedef BOOL (*AXGetBoolFn)(void);
+
+static bool verify_turbo_values(AXGetBoolFn getMotion, AXGetBoolFn getContrast, BOOL expectMotion, BOOL expectContrast) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (getMotion() == expectMotion && getContrast() == expectContrast) {
+            return true;
+        }
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.03, false);
+    }
+
+    const char *selfBin = resolve_tool("/var/jb/usr/bin/shield_ctl", "/usr/bin/shield_ctl", NULL);
+    if (!selfBin) {
+        return false;
+    }
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int code = 0;
+        NSString *out = run_exec_capture(selfBin, @[@"turbo", @"status-raw"], &code);
+        int m = -1, c = -1;
+        if (code == 0 && out.length > 0 && sscanf(out.UTF8String, "MOTION=%d CONTRAST=%d", &m, &c) == 2) {
+            if ((m != 0) == expectMotion && (c != 0) == expectContrast) {
+                return true;
+            }
+        }
+        usleep(30000);
+    }
+    return false;
+}
+
 static int cmd_turbo(NSString *sub) {
     /*
      * Accessibility preferences live in mobile's user domain (UID 501).
@@ -1048,9 +1078,6 @@ static int cmd_turbo(NSString *sub) {
         return 1;
     }
 
-    typedef void (*AXSetBoolFn)(BOOL);
-    typedef BOOL (*AXGetBoolFn)(void);
-
     AXSetBoolFn setMotion = (AXSetBoolFn)dlsym(handle, "_AXSSetReduceMotionEnabled");
     AXSetBoolFn setContrast = (AXSetBoolFn)dlsym(handle, "_AXSSetEnhanceBackgroundContrastEnabled");
     AXGetBoolFn getMotion = (AXGetBoolFn)dlsym(handle, "_AXSReduceMotionEnabled");
@@ -1062,7 +1089,13 @@ static int cmd_turbo(NSString *sub) {
         return 1;
     }
 
-    if ([sub isEqualToString:@"enable"] || [sub isEqualToString:@"on"] || [sub isEqualToString:@"1"]) {
+    if ([sub isEqualToString:@"status-raw"]) {
+        BOOL motion = getMotion();
+        BOOL contrast = getContrast();
+        dlclose(handle);
+        printf("MOTION=%d CONTRAST=%d\n", motion ? 1 : 0, contrast ? 1 : 0);
+        return 0;
+    } else if ([sub isEqualToString:@"enable"] || [sub isEqualToString:@"on"] || [sub isEqualToString:@"1"]) {
         if (![[NSFileManager defaultManager] fileExistsAtPath:kTurboSnapshotPath]) {
             NSDictionary *snap = @{
                 @"Motion": @(getMotion()),
@@ -1076,7 +1109,7 @@ static int cmd_turbo(NSString *sub) {
 
         setMotion(YES);
         setContrast(YES);
-        BOOL ok = (getMotion() == YES && getContrast() == YES);
+        BOOL ok = verify_turbo_values(getMotion, getContrast, YES, YES);
         dlclose(handle);
         if (!ok) {
             fprintf(stderr, "ERROR:Turbo UI settings could not be verified\n");
@@ -1095,7 +1128,7 @@ static int cmd_turbo(NSString *sub) {
 
         setMotion(targetMotion);
         setContrast(targetContrast);
-        BOOL ok = (getMotion() == targetMotion && getContrast() == targetContrast);
+        BOOL ok = verify_turbo_values(getMotion, getContrast, targetMotion, targetContrast);
         dlclose(handle);
         if (!ok) {
             fprintf(stderr, "ERROR:Turbo UI disable/restore could not be verified\n");
