@@ -21,6 +21,18 @@ static const char *const kStateChangedNotify = "com.nightknight.antilagshield.st
 }
 @end
 
+static NSString *safe_plist_string(NSDictionary *dict, NSString *key, NSString *fallback) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return fallback;
+    id val = dict[key];
+    return [val isKindOfClass:[NSString class]] ? (NSString *)val : fallback;
+}
+
+static BOOL safe_plist_bool(NSDictionary *dict, NSString *key, BOOL fallback) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return fallback;
+    id val = dict[key];
+    return [val isKindOfClass:[NSNumber class]] ? [(NSNumber *)val boolValue] : fallback;
+}
+
 @implementation AntiLagShieldCC
 
 - (instancetype)init {
@@ -46,12 +58,20 @@ static const char *const kStateChangedNotify = "com.nightknight.antilagshield.st
 
 - (NSString *)currentMode {
     NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:kStatePlistPath];
-    if (state) {
-        return [state[@"Active"] boolValue] ? (state[@"Mode"] ?: @"streaming") : @"off";
+    if ([state isKindOfClass:[NSDictionary class]]) {
+        if (!safe_plist_bool(state, @"Active", NO)) {
+            return @"off";
+        }
+        NSString *m = safe_plist_string(state, @"Mode", @"");
+        if ([m isEqualToString:@"gaming"]) return @"gaming";
+        if ([m isEqualToString:@"streaming"]) return @"streaming";
+        return @"off";
     }
     NSString *legacy = [NSString stringWithContentsOfFile:kLegacyStatePath encoding:NSUTF8StringEncoding error:nil];
-    if ([legacy containsString:@"gaming"]) return @"gaming";
-    if ([legacy containsString:@"ACTIVE"]) return @"streaming";
+    if ([legacy isKindOfClass:[NSString class]]) {
+        if ([legacy containsString:@"gaming"]) return @"gaming";
+        if ([legacy containsString:@"ACTIVE"]) return @"streaming";
+    }
     return @"off";
 }
 
@@ -79,7 +99,8 @@ static const char *const kStateChangedNotify = "com.nightknight.antilagshield.st
         : "/usr/bin/shield_ctl";
 
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kPrefsPath];
-    NSString *preferredMode = [prefs[@"LastMode"] isEqualToString:@"gaming"] ? @"gaming" : @"streaming";
+    NSString *lastMode = safe_plist_string(prefs, @"LastMode", @"streaming");
+    NSString *preferredMode = [lastMode isEqualToString:@"gaming"] ? @"gaming" : @"streaming";
 
     pid_t pid = 0;
     if (selected) {

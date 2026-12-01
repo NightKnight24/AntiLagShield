@@ -98,6 +98,7 @@ The suite includes the standalone `/var/jb/usr/bin/shield_ctl` controller:
 ### 🔒 Security & Trust Model
 * `shield_ctl` elevates to root (`uid=0`) to modify XNU sysctls, lock ARP entries, adjust process priorities, and clean caches.
 * Privileged commands (`start`, `stop`, `purge`, `clean`, `daemon`, `run`, `check-root`) enforce a parent-process allow-list (`AntiLagShield`, `SpringBoard`, `backboardd`) when invoked by `mobile`, and otherwise require real root (`sudo` / LaunchDaemon).
+* Preferences and state IPC plists (`/var/mobile/Library/Preferences/com.nightknight.antilagshield.plist` and `/var/mobile/Library/Caches/com.nightknight.antilagshield.state.plist`) are `mobile`-writable so the app can persist settings without root; `shield_ctl`, the SpringBoard banner, and the Control Center module enforce strict class/type validation on every read key so malformed or unexpected values safely fall back to defaults instead of crashing SpringBoard. Note that another `mobile`-scoped tweak or terminal process can still modify those plists directly.
 * On a jailbroken device, shipping a setuid/persona-elevated helper is still a deliberate trust trade-off. If you prefer CLI-only execution with no setuid/auto-elevation exposure, run `chmod 0755 /var/jb/usr/bin/shield_ctl` and invoke `shield_ctl` via `sudo` in a terminal.
 
 ```bash

@@ -269,16 +269,29 @@ static void fix_mobile_ownership(NSString *path) {
     }
 }
 
+static NSString *safe_plist_string(NSDictionary *dict, NSString *key, NSString *fallback) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return fallback;
+    id val = dict[key];
+    return [val isKindOfClass:[NSString class]] ? (NSString *)val : fallback;
+}
+
+static BOOL safe_plist_bool(NSDictionary *dict, NSString *key, BOOL fallback) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return fallback;
+    id val = dict[key];
+    return [val isKindOfClass:[NSNumber class]] ? [(NSNumber *)val boolValue] : fallback;
+}
+
 static NSMutableDictionary *load_prefs(void) {
     NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithContentsOfFile:kPrefsPath];
-    if (!dict) {
+    if (![dict isKindOfClass:[NSMutableDictionary class]]) {
         dict = [NSMutableDictionary dictionary];
     }
-    if (!dict[@"GatewayIP"]) dict[@"GatewayIP"] = @"auto";
-    if (!dict[@"GatewayMAC"]) dict[@"GatewayMAC"] = @"auto";
-    if (!dict[@"GitHubURL"]) dict[@"GitHubURL"] = kDefaultGitHubURL;
-    if (!dict[@"LastMode"]) dict[@"LastMode"] = @"streaming";
-    if (!dict[@"BannerEnabled"]) dict[@"BannerEnabled"] = @YES;
+    dict[@"GatewayIP"] = safe_plist_string(dict, @"GatewayIP", @"auto");
+    dict[@"GatewayMAC"] = safe_plist_string(dict, @"GatewayMAC", @"auto");
+    dict[@"GitHubURL"] = safe_plist_string(dict, @"GitHubURL", kDefaultGitHubURL);
+    NSString *lastMode = safe_plist_string(dict, @"LastMode", @"streaming");
+    dict[@"LastMode"] = [lastMode isEqualToString:@"gaming"] ? @"gaming" : @"streaming";
+    dict[@"BannerEnabled"] = @(safe_plist_bool(dict, @"BannerEnabled", YES));
     return dict;
 }
 
@@ -939,14 +952,23 @@ static void write_state(bool active, NSString *mode) {
 
 static NSString *read_active_mode(bool *outActive) {
     NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:kStatePlistPath];
-    if (state) {
-        bool active = [state[@"Active"] boolValue];
-        if (outActive) *outActive = active;
-        return active ? (state[@"Mode"] ?: @"streaming") : @"off";
+    if ([state isKindOfClass:[NSDictionary class]]) {
+        bool active = safe_plist_bool(state, @"Active", NO);
+        if (!active) {
+            if (outActive) *outActive = false;
+            return @"off";
+        }
+        NSString *m = safe_plist_string(state, @"Mode", @"");
+        if ([m isEqualToString:@"gaming"] || [m isEqualToString:@"streaming"]) {
+            if (outActive) *outActive = true;
+            return m;
+        }
+        if (outActive) *outActive = false;
+        return @"off";
     }
 
     NSString *legacy = [NSString stringWithContentsOfFile:kLegacyStatePath encoding:NSUTF8StringEncoding error:nil];
-    if (legacy && [legacy hasPrefix:@"ACTIVE:"]) {
+    if ([legacy isKindOfClass:[NSString class]] && [legacy hasPrefix:@"ACTIVE:"]) {
         if (outActive) *outActive = true;
         NSString *m = [[legacy substringFromIndex:7] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         return ([m isEqualToString:@"gaming"]) ? @"gaming" : @"streaming";
@@ -1338,13 +1360,13 @@ static int cmd_config(int argc, char *argv[]) {
     }
 
     GatewayInfo gw = resolve_gateway();
-    printf("MODE=%s\n", [prefs[@"GatewayIP"] UTF8String]);
+    printf("MODE=%s\n", safe_plist_string(prefs, @"GatewayIP", @"auto").UTF8String);
     printf("INTERFACE=%s\n", gw.iface);
     printf("ROUTER_IP=%s\n", gw.router_ip);
     printf("ROUTER_MAC=%s\n", gw.router_mac);
     printf("ARP_PERMANENT=%d\n", gw.arp_permanent ? 1 : 0);
-    printf("LAST_MODE=%s\n", [prefs[@"LastMode"] UTF8String]);
-    printf("GITHUB_URL=%s\n", [prefs[@"GitHubURL"] UTF8String]);
+    printf("LAST_MODE=%s\n", safe_plist_string(prefs, @"LastMode", @"streaming").UTF8String);
+    printf("GITHUB_URL=%s\n", safe_plist_string(prefs, @"GitHubURL", kDefaultGitHubURL).UTF8String);
     return 0;
 }
 
@@ -1372,7 +1394,7 @@ static int cmd_banner(NSString *sub) {
         printf("BANNER_DISABLED\n");
         return 0;
     }
-    BOOL enabled = prefs[@"BannerEnabled"] ? [prefs[@"BannerEnabled"] boolValue] : YES;
+    BOOL enabled = safe_plist_bool(prefs, @"BannerEnabled", YES);
     printf("%s\n", enabled ? "BANNER_ACTIVE" : "BANNER_INACTIVE");
     return 0;
 }
@@ -1403,17 +1425,17 @@ int main(int argc, char *argv[]) {
                 GatewayInfo gw = resolve_gateway();
                 BOOL bootDaemon = [[NSFileManager defaultManager] fileExistsAtPath:launch_daemon_plist_path()];
                 NSDictionary *prefs = load_prefs();
-                BOOL bannerEnabled = prefs[@"BannerEnabled"] ? [prefs[@"BannerEnabled"] boolValue] : YES;
+                BOOL bannerEnabled = safe_plist_bool(prefs, @"BannerEnabled", YES);
                 printf("STATE=%s\n", active ? [NSString stringWithFormat:@"ACTIVE:%@", mode].UTF8String : "INACTIVE");
                 printf("MODE=%s\n", mode.UTF8String);
-                printf("LAST_MODE=%s\n", [prefs[@"LastMode"] UTF8String]);
+                printf("LAST_MODE=%s\n", safe_plist_string(prefs, @"LastMode", @"streaming").UTF8String);
                 printf("INTERFACE=%s\n", gw.iface);
                 printf("ROUTER_IP=%s\n", gw.router_ip);
                 printf("ROUTER_MAC=%s\n", gw.router_mac);
                 printf("ARP_PERMANENT=%d\n", gw.arp_permanent ? 1 : 0);
                 printf("BOOT_DAEMON=%d\n", bootDaemon ? 1 : 0);
                 printf("BANNER_ENABLED=%d\n", bannerEnabled ? 1 : 0);
-                printf("GITHUB_URL=%s\n", [prefs[@"GitHubURL"] UTF8String]);
+                printf("GITHUB_URL=%s\n", safe_plist_string(prefs, @"GitHubURL", kDefaultGitHubURL).UTF8String);
             } else {
                 if (active) {
                     printf("ACTIVE:%s\n", mode.UTF8String);

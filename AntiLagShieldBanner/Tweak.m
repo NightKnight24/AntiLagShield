@@ -122,26 +122,39 @@ static BOOL read_sysctl_int(const char *name, int *outVal) {
     return NO;
 }
 
+static NSString *safe_plist_string(NSDictionary *dict, NSString *key, NSString *fallback) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return fallback;
+    id val = dict[key];
+    return [val isKindOfClass:[NSString class]] ? (NSString *)val : fallback;
+}
+
+static BOOL safe_plist_bool(NSDictionary *dict, NSString *key, BOOL fallback) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return fallback;
+    id val = dict[key];
+    return [val isKindOfClass:[NSNumber class]] ? [(NSNumber *)val boolValue] : fallback;
+}
+
 static BOOL is_banner_enabled(void) {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kPrefsPlistPath];
-    if (prefs && prefs[@"BannerEnabled"] != nil) {
-        return [prefs[@"BannerEnabled"] boolValue];
-    }
-    return YES;
+    return safe_plist_bool(prefs, @"BannerEnabled", YES);
 }
 
 static NSString *read_active_mode(void) {
     NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:kStatePlistPath];
-    if (state) {
-        if (![state[@"Active"] boolValue]) {
+    if ([state isKindOfClass:[NSDictionary class]]) {
+        if (!safe_plist_bool(state, @"Active", NO)) {
             return @"normal";
         }
-        NSString *m = state[@"Mode"];
-        return ([m isEqualToString:@"gaming"]) ? @"gaming" : @"streaming";
+        NSString *m = safe_plist_string(state, @"Mode", @"");
+        if ([m isEqualToString:@"gaming"]) return @"gaming";
+        if ([m isEqualToString:@"streaming"]) return @"streaming";
+        return @"normal";
     }
     NSString *legacy = [NSString stringWithContentsOfFile:kLegacyStatePath encoding:NSUTF8StringEncoding error:nil];
-    if ([legacy containsString:@"gaming"]) return @"gaming";
-    if ([legacy containsString:@"streaming"]) return @"streaming";
+    if ([legacy isKindOfClass:[NSString class]]) {
+        if ([legacy containsString:@"gaming"]) return @"gaming";
+        if ([legacy containsString:@"streaming"]) return @"streaming";
+    }
     return @"normal";
 }
 
