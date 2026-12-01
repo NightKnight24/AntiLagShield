@@ -1535,31 +1535,74 @@ static NSString *parse_ping_ms(NSString *pingOutput, int exitCode) {
 
 - (BOOL)application:(UIApplication *)app openURL:(NSURL *)url options:(NSDictionary<UIApplicationOpenURLOptionsKey,id> *)options {
     (void)app;
-    (void)options;
+    if (![[url.scheme lowercaseString] isEqualToString:@"shield"]) {
+        return NO;
+    }
     NSString *host = url.host.lowercaseString;
-    if (!host) return NO;
+    if (!host || host.length == 0) {
+        return NO;
+    }
 
     if ([host isEqualToString:@"banner"]) {
         notify_post(kShowBannerNotify);
         return YES;
     }
 
-    ShieldViewController *vc = (ShieldViewController *)self.window.rootViewController;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        int code = 0;
-        if ([host isEqualToString:@"streaming"]) {
-            run_exec_capture(shield_ctl_bin(), @[@"start", @"streaming"], &code);
-        } else if ([host isEqualToString:@"gaming"]) {
-            run_exec_capture(shield_ctl_bin(), @[@"start", @"gaming"], &code);
-        } else if ([host isEqualToString:@"normal"] || [host isEqualToString:@"off"] || [host isEqualToString:@"stop"]) {
-            run_exec_capture(shield_ctl_bin(), @[@"stop"], &code);
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if ([vc isKindOfClass:[ShieldViewController class]]) {
-                [vc syncFromSystemState];
-            }
+    NSArray<NSString *> *args = nil;
+    NSString *actionDesc = nil;
+    if ([host isEqualToString:@"streaming"]) {
+        args = @[@"start", @"streaming"];
+        actionDesc = @"Streaming Mode";
+    } else if ([host isEqualToString:@"gaming"]) {
+        args = @[@"start", @"gaming"];
+        actionDesc = @"Gaming Mode";
+    } else if ([host isEqualToString:@"normal"] || [host isEqualToString:@"off"] || [host isEqualToString:@"stop"]) {
+        args = @[@"stop"];
+        actionDesc = @"Normal Mode (Stop Shield)";
+    } else {
+        return NO;
+    }
+
+    id rawSrc = options[UIApplicationOpenURLOptionsSourceApplicationKey];
+    NSString *sourceApp = ([rawSrc isKindOfClass:[NSString class]] && [(NSString *)rawSrc length] > 0)
+        ? (NSString *)rawSrc
+        : @"An external app";
+
+    UIViewController *rootVC = self.window.rootViewController;
+    UIViewController *presenter = rootVC;
+    while (presenter.presentedViewController) {
+        presenter = presenter.presentedViewController;
+    }
+    if (!presenter) {
+        return NO;
+    }
+
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Confirm Shield URL Action"
+                                                                     message:[NSString stringWithFormat:@"%@ requested switching Anti-Lag Shield to %@. Apply this change?", sourceApp, actionDesc]
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:@"Apply" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        (void)action;
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            int code = 0;
+            NSString *out = run_exec_capture(shield_ctl_bin(), args, &code);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (code != 0) {
+                    UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"Kernel Update Failed"
+                                                                                      message:(out.length > 0 ? out : @"shield_ctl returned a non-zero exit code.")
+                                                                               preferredStyle:UIAlertControllerStyleAlert];
+                    [errAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [rootVC presentViewController:errAlert animated:YES completion:nil];
+                }
+                if ([rootVC isKindOfClass:[ShieldViewController class]]) {
+                    [(ShieldViewController *)rootVC syncFromSystemState];
+                }
+            });
         });
-    });
+    }]];
+
+    [presenter presentViewController:confirm animated:YES completion:nil];
     return YES;
 }
 

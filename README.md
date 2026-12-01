@@ -31,7 +31,7 @@ Watch the official 1080p feature walkthrough and demonstration on YouTube:
 Switch modes instantly from anywhere on your device:
 * **Control Center Module (`CCSupport`):** Swipe down from the top-right corner inside any app or game, and tap the Anti-Lag Shield module to toggle between Active and Off.
 * **Notification Bar Banner (`SpringBoard` Adjunct Platter):** Swipe down the Notification Center / Lock Screen for 1-tap controls right inside a persistent native platter — switch between **Streaming**, **Gaming**, and **Normal** modes, or tap **Clear RAM** and **Clear Cache** with live megabyte readouts (without dismissing the banner).
-* **Siri Shortcuts & Widgets:** Custom URL schemes (`shield://streaming`, `shield://gaming`, `shield://normal`) allow 1-tap switching from Lock Screen circular widgets, Home Screen icons, or voice commands.
+* **Custom URL Scheme (`shield://`):** Launch the app with `shield://streaming`, `shield://gaming`, `shield://normal`, or `shield://banner` from Home Screen bookmarks or Shortcuts (mode changes prompt for in-app confirmation before modifying kernel state).
 
 ### 2. 🚀 100% Passive Kernel Model (0% Background CPU)
 * **Zero Background Loops:** No persistent daemon loops, no process forks, and 0% idle CPU drain.

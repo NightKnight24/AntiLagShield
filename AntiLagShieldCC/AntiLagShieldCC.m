@@ -103,21 +103,23 @@ static BOOL safe_plist_bool(NSDictionary *dict, NSString *key, BOOL fallback) {
     NSString *preferredMode = [lastMode isEqualToString:@"gaming"] ? @"gaming" : @"streaming";
 
     pid_t pid = 0;
+    int status = 0;
+    int spawnErr = -1;
     if (selected) {
         const char *argv[] = {ctl, "start", preferredMode.UTF8String, NULL};
-        if (posix_spawn(&pid, ctl, NULL, NULL, (char * const *)argv, environ) == 0) {
-            int status = 0;
-            waitpid(pid, &status, 0);
-        }
+        spawnErr = posix_spawn(&pid, ctl, NULL, NULL, (char * const *)argv, environ);
     } else {
         const char *argv[] = {ctl, "stop", NULL};
-        if (posix_spawn(&pid, ctl, NULL, NULL, (char * const *)argv, environ) == 0) {
-            int status = 0;
-            waitpid(pid, &status, 0);
-        }
+        spawnErr = posix_spawn(&pid, ctl, NULL, NULL, (char * const *)argv, environ);
     }
 
-    [self refreshState];
+    pid_t waited = (spawnErr == 0) ? waitpid(pid, &status, 0) : -1;
+    BOOL ok = (spawnErr == 0 && waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    if (ok) {
+        [self refreshState];
+    } else {
+        NSLog(@"[AntiLagShieldCC] shield_ctl failed (spawnErr=%d, status=%d)", spawnErr, status);
+    }
 }
 
 @end
