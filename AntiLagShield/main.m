@@ -17,6 +17,8 @@ extern char **environ;
 static const char *const kStateChangedNotify = "com.nightknight.antilagshield.statechanged";
 static const char *const kShowBannerNotify = "com.nightknight.antilagshield.showbanner";
 
+static NSString *const kTurboSnapshotPath = @"/var/mobile/Library/Caches/com.nightknight.antilagshield.turbo.plist";
+
 typedef void (*AXSetBoolFn)(BOOL);
 typedef BOOL (*AXGetBoolFn)(void);
 
@@ -27,12 +29,45 @@ static BOOL set_turbo_ui(BOOL enabled) {
     AXSetBoolFn setMotion = (AXSetBoolFn)dlsym(handle, "_AXSSetReduceMotionEnabled");
     AXSetBoolFn setContrast = (AXSetBoolFn)dlsym(handle, "_AXSSetEnhanceBackgroundContrastEnabled");
     AXGetBoolFn getMotion = (AXGetBoolFn)dlsym(handle, "_AXSReduceMotionEnabled");
+    AXGetBoolFn getContrast = (AXGetBoolFn)dlsym(handle, "_AXSEnhanceBackgroundContrastEnabled");
 
-    if (setMotion) setMotion(enabled);
-    if (setContrast) setContrast(enabled);
-    BOOL current = getMotion ? getMotion() : NO;
-    dlclose(handle);
-    return (current == enabled);
+    if (!setMotion || !getMotion || !setContrast || !getContrast) {
+        dlclose(handle);
+        return NO;
+    }
+
+    if (enabled) {
+        if (![[NSFileManager defaultManager] fileExistsAtPath:kTurboSnapshotPath]) {
+            NSDictionary *snap = @{
+                @"Motion": @(getMotion()),
+                @"Contrast": @(getContrast())
+            };
+            NSString *dir = [kTurboSnapshotPath stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            [snap writeToFile:kTurboSnapshotPath atomically:YES];
+        }
+        setMotion(YES);
+        setContrast(YES);
+        BOOL ok = (getMotion() == YES && getContrast() == YES);
+        dlclose(handle);
+        return ok;
+    } else {
+        BOOL targetMotion = NO;
+        BOOL targetContrast = NO;
+        NSDictionary *snap = [NSDictionary dictionaryWithContentsOfFile:kTurboSnapshotPath];
+        if ([snap isKindOfClass:[NSDictionary class]]) {
+            if ([snap[@"Motion"] isKindOfClass:[NSNumber class]]) targetMotion = [snap[@"Motion"] boolValue];
+            if ([snap[@"Contrast"] isKindOfClass:[NSNumber class]]) targetContrast = [snap[@"Contrast"] boolValue];
+        }
+        setMotion(targetMotion);
+        setContrast(targetContrast);
+        BOOL ok = (getMotion() == targetMotion && getContrast() == targetContrast);
+        dlclose(handle);
+        if (ok) {
+            [[NSFileManager defaultManager] removeItemAtPath:kTurboSnapshotPath error:nil];
+        }
+        return ok;
+    }
 }
 
 static BOOL get_turbo_ui_status(void) {
@@ -40,7 +75,8 @@ static BOOL get_turbo_ui_status(void) {
     if (!handle) return NO;
 
     AXGetBoolFn getMotion = (AXGetBoolFn)dlsym(handle, "_AXSReduceMotionEnabled");
-    BOOL res = getMotion ? getMotion() : NO;
+    AXGetBoolFn getContrast = (AXGetBoolFn)dlsym(handle, "_AXSEnhanceBackgroundContrastEnabled");
+    BOOL res = (getMotion && getContrast) ? (getMotion() && getContrast()) : (getMotion ? getMotion() : NO);
     dlclose(handle);
     return res;
 }

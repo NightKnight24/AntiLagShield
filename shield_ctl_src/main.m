@@ -30,6 +30,8 @@ extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t * __restri
 static NSString *const kPrefsPath = @"/var/mobile/Library/Preferences/com.nightknight.antilagshield.plist";
 static NSString *const kStatePlistPath = @"/var/mobile/Library/Caches/com.nightknight.antilagshield.state.plist";
 static NSString *const kLegacyStatePath = @"/var/mobile/Library/Caches/shield_state.txt";
+static NSString *const kSnapshotPlistPath = @"/var/mobile/Library/Caches/com.nightknight.antilagshield.snapshot.plist";
+static NSString *const kTurboSnapshotPath = @"/var/mobile/Library/Caches/com.nightknight.antilagshield.turbo.plist";
 static NSString *const kDefaultGitHubURL = @"https://github.com/NightKnight24";
 static const char *const kStateChangedNotify = "com.nightknight.antilagshield.statechanged";
 
@@ -407,6 +409,16 @@ static GatewayInfo resolve_gateway(void) {
     return info;
 }
 
+static bool read_sysctl_int_val(const char *name, int *outVal) {
+    int val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname(name, &val, &len, NULL, 0) != 0) {
+        return false;
+    }
+    if (outVal) *outVal = val;
+    return true;
+}
+
 static bool set_sysctl_int(const char *name, int value) {
     if (sysctlbyname(name, NULL, NULL, &value, sizeof(value)) != 0) {
         return false;
@@ -424,7 +436,138 @@ typedef struct {
     int value;
 } SysctlPair;
 
-static void adjust_process_priorities(bool active) {
+static const char *const kAllTunedSysctlKeys[] = {
+    "net.inet.tcp.blackhole",
+    "net.inet.udp.blackhole",
+    "net.inet.icmp.drop_redirect",
+    "net.inet.ip.redirect",
+    "net.inet6.icmp6.rediraccept",
+    "net.inet.tcp.drop_synfin",
+    "net.qos.policy.wifi_enabled",
+    "net.qos.policy.capable_enabled",
+    "net.qos.reset_dscp_to_wifi_ac_map",
+    "kern.memorystatus_purge_on_warning",
+    "net.inet.tcp.always_keepalive",
+    "net.inet.tcp.keepidle",
+    "kern.ipc.somaxconn",
+    "net.inet.tcp.tso",
+    "net.inet.tcp.delayed_ack",
+    "net.inet.tcp.sendspace",
+    "net.inet.tcp.recvspace",
+    "net.inet.tcp.autorcvbufmax",
+    "net.inet.tcp.autosndbufmax",
+    "net.inet.udp.recvspace",
+    "net.inet.udp.maxdgram"
+};
+
+static bool is_awdl_currently_up(bool *outExists) {
+    if (outExists) *outExists = false;
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) != 0) return false;
+
+    bool isUp = false;
+    for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name && strcmp(ifa->ifa_name, "awdl0") == 0) {
+            if (outExists) *outExists = true;
+            if (ifa->ifa_flags & IFF_UP) {
+                isUp = true;
+                break;
+            }
+        }
+    }
+    freeifaddrs(ifap);
+    return isUp;
+}
+
+static bool get_proc_name_by_pid(pid_t pid, char *outBuf, size_t cap) {
+    if (!outBuf || cap == 0 || pid <= 0) return false;
+    outBuf[0] = '\0';
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    struct kinfo_proc kp;
+    memset(&kp, 0, sizeof(kp));
+    size_t len = sizeof(kp);
+    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len < sizeof(kp)) {
+        return false;
+    }
+    strlcpy(outBuf, kp.kp_proc.p_comm, cap);
+    return (outBuf[0] != '\0');
+}
+
+static NSMutableDictionary *load_or_create_snapshot(void) {
+    NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:kSnapshotPlistPath];
+    if ([existing isKindOfClass:[NSDictionary class]] &&
+        [existing[@"Sysctls"] isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *mut = [existing mutableCopy];
+        mut[@"Sysctls"] = [existing[@"Sysctls"] mutableCopy];
+        if ([existing[@"ProcessPriorities"] isKindOfClass:[NSDictionary class]]) {
+            mut[@"ProcessPriorities"] = [existing[@"ProcessPriorities"] mutableCopy];
+        } else {
+            mut[@"ProcessPriorities"] = [NSMutableDictionary dictionary];
+        }
+        return mut;
+    }
+
+    NSMutableDictionary *snap = [NSMutableDictionary dictionary];
+    NSMutableDictionary *sysctls = [NSMutableDictionary dictionary];
+    for (size_t i = 0; i < sizeof(kAllTunedSysctlKeys) / sizeof(kAllTunedSysctlKeys[0]); i++) {
+        int val = 0;
+        if (read_sysctl_int_val(kAllTunedSysctlKeys[i], &val)) {
+            sysctls[[NSString stringWithUTF8String:kAllTunedSysctlKeys[i]]] = @(val);
+        }
+    }
+    bool awdlExists = false;
+    bool awdlUp = is_awdl_currently_up(&awdlExists);
+    snap[@"Sysctls"] = sysctls;
+    snap[@"AWDLWasUp"] = @(awdlExists ? awdlUp : true);
+    snap[@"ProcessPriorities"] = [NSMutableDictionary dictionary];
+    snap[@"CapturedAt"] = @([[NSDate date] timeIntervalSince1970]);
+
+    NSString *cacheDir = [kSnapshotPlistPath stringByDeletingLastPathComponent];
+    [[NSFileManager defaultManager] createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![snap writeToFile:kSnapshotPlistPath atomically:YES]) {
+        fprintf(stderr, "ERROR:Failed to write pre-apply snapshot to %s\n", kSnapshotPlistPath.UTF8String);
+        return nil;
+    }
+    fix_mobile_ownership(kSnapshotPlistPath);
+    return snap;
+}
+
+static void save_snapshot(NSDictionary *snap) {
+    if (!snap) return;
+    if ([snap writeToFile:kSnapshotPlistPath atomically:YES]) {
+        fix_mobile_ownership(kSnapshotPlistPath);
+    }
+}
+
+static bool delete_arp_entry(const char *ip, const char *iface) {
+    if (!ip || ip[0] == '\0') return true;
+    const char *arp_bin = resolve_tool("/var/jb/usr/sbin/arp", "/usr/sbin/arp", "/sbin/arp");
+    if (!arp_bin) {
+        fprintf(stderr, "WARNING:arp binary not found while deleting %s\n", ip);
+        return false;
+    }
+
+    int code = 0;
+    NSArray<NSString *> *args = (iface && iface[0] != '\0')
+        ? @[@"-d", [NSString stringWithUTF8String:ip], @"ifscope", [NSString stringWithUTF8String:iface]]
+        : @[@"-d", [NSString stringWithUTF8String:ip]];
+    run_exec_capture(arp_bin, args, &code);
+    if (code != 0) {
+        fprintf(stderr, "WARNING:arp -d %s exited with status %d\n", ip, code);
+        return false;
+    }
+
+    bool stillPerm = false;
+    char remMac[32] = {0};
+    query_arp_table(ip, remMac, sizeof(remMac), &stillPerm);
+    if (stillPerm) {
+        fprintf(stderr, "WARNING:Static ARP entry for %s still present after delete\n", ip);
+        return false;
+    }
+    return true;
+}
+
+static void adjust_process_priorities_with_snapshot(NSMutableDictionary *snapshot) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
     size_t size = 0;
     if (sysctl(mib, 3, NULL, &size, NULL, 0) != 0 || size == 0) {
@@ -454,6 +597,10 @@ static void adjust_process_priorities(bool active) {
         "analyticsd", "triald", "photoanalysisd"
     };
 
+    NSMutableDictionary *procMap = [snapshot[@"ProcessPriorities"] isKindOfClass:[NSMutableDictionary class]]
+        ? snapshot[@"ProcessPriorities"]
+        : [NSMutableDictionary dictionary];
+
     size_t count = size / sizeof(struct kinfo_proc);
     for (size_t i = 0; i < count; i++) {
         pid_t pid = procs[i].kp_proc.p_pid;
@@ -461,40 +608,125 @@ static void adjust_process_priorities(bool active) {
         const char *comm = procs[i].kp_proc.p_comm;
         if (!comm || comm[0] == '\0') continue;
 
+        int targetNice = 0;
+        bool matched = false;
         for (size_t v = 0; v < sizeof(kVipNames) / sizeof(kVipNames[0]); v++) {
             if (strcasestr(comm, kVipNames[v]) != NULL) {
-                setpriority(PRIO_PROCESS, (id_t)pid, active ? -10 : 0);
+                targetNice = -10;
+                matched = true;
                 break;
             }
         }
-
-        for (size_t h = 0; h < sizeof(kHogNames) / sizeof(kHogNames[0]); h++) {
-            if (strcasecmp(comm, kHogNames[h]) == 0) {
-                setpriority(PRIO_PROCESS, (id_t)pid, active ? 10 : 0);
-                break;
+        if (!matched) {
+            for (size_t h = 0; h < sizeof(kHogNames) / sizeof(kHogNames[0]); h++) {
+                if (strcasecmp(comm, kHogNames[h]) == 0) {
+                    targetNice = 10;
+                    matched = true;
+                    break;
+                }
             }
+        }
+        if (!matched) continue;
+
+        errno = 0;
+        int origNice = getpriority(PRIO_PROCESS, (id_t)pid);
+        if (errno != 0) {
+            fprintf(stderr, "WARNING:Skipping pid %d (%s): unable to read original nice (errno=%d)\n",
+                    (int)pid, comm, errno);
+            continue;
+        }
+
+        NSString *pidKey = [NSString stringWithFormat:@"%d", (int)pid];
+        if (!procMap[pidKey]) {
+            procMap[pidKey] = @{
+                @"comm": [NSString stringWithUTF8String:comm] ?: @"",
+                @"nice": @(origNice)
+            };
+        }
+
+        if (setpriority(PRIO_PROCESS, (id_t)pid, targetNice) != 0) {
+            fprintf(stderr, "WARNING:setpriority(%d, %d) failed for %s (errno=%d)\n",
+                    (int)pid, targetNice, comm, errno);
         }
     }
 
+    snapshot[@"ProcessPriorities"] = procMap;
     free(procs);
 }
 
+static void restore_process_priorities_from_snapshot(NSDictionary *snapshot) {
+    NSDictionary *procMap = [snapshot[@"ProcessPriorities"] isKindOfClass:[NSDictionary class]]
+        ? snapshot[@"ProcessPriorities"]
+        : nil;
+    if (!procMap) return;
+
+    for (id key in procMap) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        NSDictionary *entry = procMap[key];
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSString *recordedComm = [entry[@"comm"] isKindOfClass:[NSString class]] ? entry[@"comm"] : nil;
+        NSNumber *origNiceNum = [entry[@"nice"] isKindOfClass:[NSNumber class]] ? entry[@"nice"] : nil;
+        if (!recordedComm || !origNiceNum) continue;
+
+        pid_t pid = (pid_t)[(NSString *)key intValue];
+        if (pid <= 1) continue;
+
+        char curComm[MAXCOMLEN + 1] = {0};
+        if (!get_proc_name_by_pid(pid, curComm, sizeof(curComm))) {
+            continue;
+        }
+        if (strcmp(curComm, recordedComm.UTF8String) != 0) {
+            continue;
+        }
+
+        int origNice = origNiceNum.intValue;
+        if (setpriority(PRIO_PROCESS, (id_t)pid, origNice) != 0 && errno != ESRCH) {
+            fprintf(stderr, "WARNING:Failed to restore nice=%d for pid %d (%s) (errno=%d)\n",
+                    origNice, (int)pid, curComm, errno);
+        }
+    }
+}
+
 static bool set_awdl_up(bool up) {
+    bool awdlExists = false;
+    is_awdl_currently_up(&awdlExists);
+    if (!awdlExists) return false;
+
     const char *ifconfig_bin = resolve_tool("/var/jb/sbin/ifconfig", "/sbin/ifconfig", "/usr/sbin/ifconfig");
     if (!ifconfig_bin) return false;
-    int check_code = 0;
-    run_exec_capture(ifconfig_bin, @[@"awdl0"], &check_code);
-    if (check_code != 0) return false;
 
     int set_code = 0;
     run_exec_capture(ifconfig_bin, @[@"awdl0", up ? @"up" : @"down"], &set_code);
-    return (set_code == 0);
+    if (set_code != 0) return false;
+
+    bool nowUp = is_awdl_currently_up(&awdlExists);
+    return (nowUp == up);
 }
 
 static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, GatewayInfo *outGw) {
+    NSMutableDictionary *snapshot = load_or_create_snapshot();
+    if (!snapshot) {
+        if (outApplied) *outApplied = 0;
+        if (outTotal) *outTotal = 0;
+        return false;
+    }
+
     GatewayInfo gw = resolve_gateway();
 
-    /* Lock static ARP entry if gateway IP and MAC were resolved */
+    /* If an old static ARP entry for a different gateway/interface was locked, delete it first */
+    NSDictionary *prevArp = [snapshot[@"ARP"] isKindOfClass:[NSDictionary class]] ? snapshot[@"ARP"] : nil;
+    if (prevArp) {
+        NSString *prevIP = [prevArp[@"IP"] isKindOfClass:[NSString class]] ? prevArp[@"IP"] : @"";
+        NSString *prevIf = [prevArp[@"Interface"] isKindOfClass:[NSString class]] ? prevArp[@"Interface"] : @"";
+        if (prevIP.length > 0 &&
+            (strcmp(prevIP.UTF8String, gw.router_ip) != 0 || strcmp(prevIf.UTF8String, gw.iface) != 0)) {
+            delete_arp_entry(prevIP.UTF8String, prevIf.UTF8String);
+            [snapshot removeObjectForKey:@"ARP"];
+        }
+    }
+
+    /* Lock static ARP entry if gateway IP and MAC were resolved, and verify it actually locked */
+    gw.arp_permanent = false;
     const char *arp_bin = resolve_tool("/var/jb/usr/sbin/arp", "/usr/sbin/arp", "/sbin/arp");
     if (arp_bin && gw.router_ip[0] != '\0' && gw.router_mac[0] != '\0') {
         int code = 0;
@@ -505,7 +737,17 @@ static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, 
         bool perm = false;
         char verifyMac[32] = {0};
         query_arp_table(gw.router_ip, verifyMac, sizeof(verifyMac), &perm);
-        gw.arp_permanent = perm;
+        if (code == 0 && perm && strcasecmp(verifyMac, gw.router_mac) == 0) {
+            gw.arp_permanent = true;
+            snapshot[@"ARP"] = @{
+                @"IP": ipStr,
+                @"MAC": macStr,
+                @"Interface": ifStr
+            };
+        } else {
+            fprintf(stderr, "WARNING:ARP lock failed or unverified for %s (%s) on %s (exit=%d, perm=%d)\n",
+                    gw.router_ip, gw.router_mac, gw.iface, code, perm ? 1 : 0);
+        }
     }
 
     bool isGaming = [mode isEqualToString:@"gaming"];
@@ -555,6 +797,9 @@ static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, 
         totalCount++;
         if (set_sysctl_int(commonPairs[i].name, commonPairs[i].value)) {
             okCount++;
+        } else {
+            fprintf(stderr, "WARNING:Failed to set %s=%d (errno=%d)\n",
+                    commonPairs[i].name, commonPairs[i].value, errno);
         }
     }
 
@@ -566,13 +811,18 @@ static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, 
         totalCount++;
         if (set_sysctl_int(modePairs[i].name, modePairs[i].value)) {
             okCount++;
-        } else if (strcmp(modePairs[i].name, "net.inet.tcp.delayed_ack") == 0 ||
-                   strcmp(modePairs[i].name, "net.inet.tcp.autorcvbufmax") == 0) {
-            criticalOk = false;
+        } else {
+            fprintf(stderr, "WARNING:Failed to set %s=%d (errno=%d)\n",
+                    modePairs[i].name, modePairs[i].value, errno);
+            if (strcmp(modePairs[i].name, "net.inet.tcp.delayed_ack") == 0 ||
+                strcmp(modePairs[i].name, "net.inet.tcp.autorcvbufmax") == 0) {
+                criticalOk = false;
+            }
         }
     }
 
-    adjust_process_priorities(true);
+    adjust_process_priorities_with_snapshot(snapshot);
+    save_snapshot(snapshot);
     set_awdl_up(false);
 
     if (outApplied) *outApplied = okCount;
@@ -583,47 +833,59 @@ static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, 
 }
 
 static bool revert_optimizations(void) {
-    set_awdl_up(true);
-
-    GatewayInfo gw = resolve_gateway();
-    const char *arp_bin = resolve_tool("/var/jb/usr/sbin/arp", "/usr/sbin/arp", "/sbin/arp");
-    if (arp_bin && gw.router_ip[0] != '\0' && gw.arp_permanent) {
-        int code = 0;
-        run_exec_capture(arp_bin, @[
-            @"-d",
-            [NSString stringWithUTF8String:gw.router_ip],
-            @"ifscope",
-            [NSString stringWithUTF8String:gw.iface]
-        ], &code);
+    NSDictionary *snapshot = [NSDictionary dictionaryWithContentsOfFile:kSnapshotPlistPath];
+    if (![snapshot isKindOfClass:[NSDictionary class]] ||
+        ![snapshot[@"Sysctls"] isKindOfClass:[NSDictionary class]]) {
+        fprintf(stderr, "ERROR:No pre-shield snapshot found — restore may be incomplete; refusing to write hard-coded defaults\n");
+        set_awdl_up(true);
+        return false;
     }
 
-    const SysctlPair stockPairs[] = {
-        {"net.inet.tcp.blackhole", 0},
-        {"net.inet.udp.blackhole", 0},
-        {"net.inet.icmp.drop_redirect", 0},
-        {"net.inet.ip.redirect", 1},
-        {"net.inet6.icmp6.rediraccept", 1},
-        {"net.inet.tcp.drop_synfin", 0},
-        {"net.inet.tcp.tso", 1},
-        {"net.inet.tcp.delayed_ack", 3},
-        {"net.inet.tcp.sendspace", 131072},
-        {"net.inet.tcp.recvspace", 131072},
-        {"net.inet.tcp.autorcvbufmax", 2097152},
-        {"net.inet.tcp.autosndbufmax", 2097152},
-        {"net.inet.udp.recvspace", 786896},
-        {"kern.ipc.somaxconn", 128},
-        {"kern.memorystatus_purge_on_warning", 1},
-    };
-
-    int okCount = 0;
-    for (size_t i = 0; i < sizeof(stockPairs) / sizeof(stockPairs[0]); i++) {
-        if (set_sysctl_int(stockPairs[i].name, stockPairs[i].value)) {
-            okCount++;
+    NSNumber *awdlWasUp = [snapshot[@"AWDLWasUp"] isKindOfClass:[NSNumber class]] ? snapshot[@"AWDLWasUp"] : nil;
+    if (!awdlWasUp || [awdlWasUp boolValue]) {
+        if (!set_awdl_up(true)) {
+            bool exists = false;
+            is_awdl_currently_up(&exists);
+            if (exists) {
+                fprintf(stderr, "WARNING:Failed to bring awdl0 back up during stop\n");
+            }
         }
     }
 
-    adjust_process_priorities(false);
-    return (okCount > 0);
+    NSDictionary *arpSnap = [snapshot[@"ARP"] isKindOfClass:[NSDictionary class]] ? snapshot[@"ARP"] : nil;
+    if (arpSnap) {
+        NSString *arpIP = [arpSnap[@"IP"] isKindOfClass:[NSString class]] ? arpSnap[@"IP"] : nil;
+        NSString *arpIf = [arpSnap[@"Interface"] isKindOfClass:[NSString class]] ? arpSnap[@"Interface"] : nil;
+        if (arpIP.length > 0) {
+            delete_arp_entry(arpIP.UTF8String, arpIf.UTF8String);
+        }
+    }
+
+    NSDictionary *sysctls = snapshot[@"Sysctls"];
+    int okCount = 0;
+    int failCount = 0;
+    for (id key in sysctls) {
+        if (![key isKindOfClass:[NSString class]]) continue;
+        id valObj = sysctls[key];
+        if (![valObj isKindOfClass:[NSNumber class]]) continue;
+
+        NSString *keyStr = (NSString *)key;
+        int origVal = [(NSNumber *)valObj intValue];
+        if (set_sysctl_int(keyStr.UTF8String, origVal)) {
+            okCount++;
+        } else {
+            failCount++;
+            fprintf(stderr, "WARNING:Failed to restore %s=%d (errno=%d)\n",
+                    keyStr.UTF8String, origVal, errno);
+        }
+    }
+
+    restore_process_priorities_from_snapshot(snapshot);
+
+    if (failCount == 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:kSnapshotPlistPath error:nil];
+    }
+    return (okCount > 0 && failCount == 0);
 }
 
 static void write_state(bool active, NSString *mode) {
@@ -750,36 +1012,68 @@ static int cmd_turbo(NSString *sub) {
     AXGetBoolFn getMotion = (AXGetBoolFn)dlsym(handle, "_AXSReduceMotionEnabled");
     AXGetBoolFn getContrast = (AXGetBoolFn)dlsym(handle, "_AXSEnhanceBackgroundContrastEnabled");
 
-    if (!setMotion || !getMotion) {
+    if (!setMotion || !getMotion || !setContrast || !getContrast) {
         dlclose(handle);
         fprintf(stderr, "ERROR:Accessibility symbols missing\n");
         return 1;
     }
 
     if ([sub isEqualToString:@"enable"] || [sub isEqualToString:@"on"] || [sub isEqualToString:@"1"]) {
+        if (![[NSFileManager defaultManager] fileExistsAtPath:kTurboSnapshotPath]) {
+            NSDictionary *snap = @{
+                @"Motion": @(getMotion()),
+                @"Contrast": @(getContrast())
+            };
+            NSString *dir = [kTurboSnapshotPath stringByDeletingLastPathComponent];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            [snap writeToFile:kTurboSnapshotPath atomically:YES];
+            fix_mobile_ownership(kTurboSnapshotPath);
+        }
+
         setMotion(YES);
-        if (setContrast) setContrast(YES);
-        BOOL verified = getMotion();
+        setContrast(YES);
+        BOOL ok = (getMotion() == YES && getContrast() == YES);
         dlclose(handle);
-        if (!verified) {
-            fprintf(stderr, "ERROR:Reduce Motion could not be enabled\n");
+        if (!ok) {
+            fprintf(stderr, "ERROR:Turbo UI settings could not be verified\n");
             return 1;
         }
         printf("TURBO_ENABLED\n");
         return 0;
     } else if ([sub isEqualToString:@"disable"] || [sub isEqualToString:@"off"] || [sub isEqualToString:@"0"]) {
-        setMotion(NO);
-        if (setContrast) setContrast(NO);
+        BOOL targetMotion = NO;
+        BOOL targetContrast = NO;
+        NSDictionary *snap = [NSDictionary dictionaryWithContentsOfFile:kTurboSnapshotPath];
+        if ([snap isKindOfClass:[NSDictionary class]]) {
+            if ([snap[@"Motion"] isKindOfClass:[NSNumber class]]) targetMotion = [snap[@"Motion"] boolValue];
+            if ([snap[@"Contrast"] isKindOfClass:[NSNumber class]]) targetContrast = [snap[@"Contrast"] boolValue];
+        }
+
+        setMotion(targetMotion);
+        setContrast(targetContrast);
+        BOOL ok = (getMotion() == targetMotion && getContrast() == targetContrast);
         dlclose(handle);
+        if (!ok) {
+            fprintf(stderr, "ERROR:Turbo UI disable/restore could not be verified\n");
+            return 1;
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:kTurboSnapshotPath error:nil];
         printf("TURBO_DISABLED\n");
         return 0;
     } else {
         BOOL motion = getMotion();
-        BOOL contrast = getContrast ? getContrast() : motion;
+        BOOL contrast = getContrast();
         dlclose(handle);
         printf("%s\n", (motion && contrast) ? "TURBO_ACTIVE" : "TURBO_INACTIVE");
         return 0;
     }
+}
+
+static bool restore_turbo_if_snapshotted(void) {
+    if (![[NSFileManager defaultManager] fileExistsAtPath:kTurboSnapshotPath]) {
+        return true;
+    }
+    return (cmd_turbo(@"disable") == 0);
 }
 
 static bool get_iface_counters(const char *iface, uint64_t *rx, uint64_t *tx) {
@@ -1154,6 +1448,9 @@ int main(int argc, char *argv[]) {
             }
             if (!drop_privileges_to_mobile()) {
                 return 1;
+            }
+            if (!restore_turbo_if_snapshotted()) {
+                fprintf(stderr, "WARNING:Failed to restore pre-Turbo accessibility settings\n");
             }
             write_state(false, @"off");
             printf("SHIELD_STOPPED\n");
