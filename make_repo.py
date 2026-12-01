@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-import os, hashlib, gzip, tarfile, io, shutil
+import argparse, os, hashlib, gzip, tarfile, io, shutil, subprocess, sys
+
+parser = argparse.ArgumentParser(description="Build APT repository metadata for Anti-Lag Shield.")
+parser.add_argument("--gpg-key", default=os.environ.get("ANTILAG_GPG_KEY", "").strip(),
+                    help="GPG key ID/fingerprint used to sign Release.gpg and InRelease (or set ANTILAG_GPG_KEY).")
+args = parser.parse_args()
 
 REPO_DIR = os.path.join(os.path.dirname(__file__), "repo")
 DEBS_DIR = os.path.join(REPO_DIR, "debs")
@@ -7,13 +12,21 @@ DIST_DIR = os.path.join(os.path.dirname(__file__), "dist")
 
 os.makedirs(DEBS_DIR, exist_ok=True)
 
-# Copy latest debs and tipa
-for item in os.listdir(DIST_DIR):
+# Copy latest debs and tipa, and keep dist/SHA256SUMS.txt in sync
+sha_lines = []
+for item in sorted(os.listdir(DIST_DIR)):
     src = os.path.join(DIST_DIR, item)
     if item.endswith(".deb"):
         shutil.copy2(src, os.path.join(DEBS_DIR, item))
+        with open(src, "rb") as f:
+            sha256 = hashlib.sha256(f.read()).hexdigest()
+        sha_lines.append(f"{sha256}  {item}\n")
     elif item.endswith(".tipa"):
         shutil.copy2(src, os.path.join(REPO_DIR, item))
+
+if sha_lines:
+    with open(os.path.join(DIST_DIR, "SHA256SUMS.txt"), "w", encoding="utf-8") as sf:
+        sf.writelines(sha_lines)
 
 def extract_control_from_deb(deb_path):
     with open(deb_path, "rb") as f:
@@ -101,8 +114,28 @@ SHA256:
  {gz_sha} {gz_sz} Packages.gz
 """
 
-with open(os.path.join(REPO_DIR, "Release"), "w", encoding="utf-8") as rf:
+release_path = os.path.join(REPO_DIR, "Release")
+with open(release_path, "w", encoding="utf-8") as rf:
     rf.write(release_content)
+
+release_gpg_path = os.path.join(REPO_DIR, "Release.gpg")
+inrelease_path = os.path.join(REPO_DIR, "InRelease")
+if args.gpg_key:
+    gpg_bin = shutil.which("gpg")
+    if not gpg_bin:
+        print("Error: --gpg-key/ANTILAG_GPG_KEY specified, but 'gpg' is not installed on PATH.", file=sys.stderr)
+        sys.exit(1)
+    subprocess.run(
+        [gpg_bin, "--batch", "--yes", "--armor", "--detach-sign", "-u", args.gpg_key, "-o", release_gpg_path, release_path],
+        check=True,
+    )
+    subprocess.run(
+        [gpg_bin, "--batch", "--yes", "--clearsign", "-u", args.gpg_key, "-o", inrelease_path, release_path],
+        check=True,
+    )
+    print(f"==> Signed Release.gpg and InRelease with GPG key {args.gpg_key}")
+else:
+    print("Note: No GPG key provided; skipping Release.gpg / InRelease signing (set ANTILAG_GPG_KEY or pass --gpg-key to sign).")
 
 # Generate HTML Landing Page
 html_content = """<!DOCTYPE html>
