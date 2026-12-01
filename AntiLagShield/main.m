@@ -211,8 +211,11 @@ static int query_iokit_battery_percent(BOOL *outCharging) {
 @property (nonatomic, strong) UILabel *iconLabel;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UIView *jbWarningCard;
+@property (nonatomic, strong) UILabel *jbWarningLabel;
 @property (nonatomic, strong) UILabel *statusBadge;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
+@property (nonatomic, assign) BOOL jbAvailable;
 
 @property (nonatomic, strong) UIView *telemetryCard;
 @property (nonatomic, strong) UILabel *rTitle;
@@ -334,6 +337,22 @@ static int query_iokit_battery_percent(BOOL *outCharging) {
     self.subLabel.adjustsFontSizeToFitWidth = YES;
     self.subLabel.minimumScaleFactor = 0.70;
     [self.scrollView addSubview:self.subLabel];
+
+    self.jbWarningCard = [[UIView alloc] init];
+    self.jbWarningCard.backgroundColor = [UIColor colorWithRed:0.28 green:0.08 blue:0.08 alpha:0.95];
+    self.jbWarningCard.layer.cornerRadius = 14;
+    self.jbWarningCard.layer.borderWidth = 1.0;
+    self.jbWarningCard.layer.borderColor = [UIColor colorWithRed:1.0 green:0.35 blue:0.35 alpha:0.6].CGColor;
+    self.jbWarningCard.hidden = YES;
+    [self.scrollView addSubview:self.jbWarningCard];
+
+    self.jbWarningLabel = [[UILabel alloc] init];
+    self.jbWarningLabel.text = @"Jailbreak Required — Anti-Lag Shield requires a jailbroken iPhone or iPad with root access. Stock iOS/iPadOS cannot be tuned.";
+    self.jbWarningLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.jbWarningLabel.textColor = [UIColor colorWithRed:1.0 green:0.85 blue:0.85 alpha:1.0];
+    self.jbWarningLabel.textAlignment = NSTextAlignmentCenter;
+    self.jbWarningLabel.numberOfLines = 0;
+    [self.jbWarningCard addSubview:self.jbWarningLabel];
 
     self.statusBadge = [[UILabel alloc] init];
     self.statusBadge.text = @"●  CHECKING KERNEL STATE";
@@ -768,6 +787,16 @@ static int query_iokit_battery_percent(BOOL *outCharging) {
     self.subLabel.frame = CGRectMake(startX, y, contentW, 20);
     y += 28;
 
+    if (!self.jbWarningCard.hidden) {
+        CGSize warnSize = [self.jbWarningLabel sizeThatFits:CGSizeMake(contentW - 24.0, CGFLOAT_MAX)];
+        CGFloat warnH = MAX(52.0, warnSize.height + 20.0);
+        self.jbWarningCard.frame = CGRectMake(startX, y, contentW, warnH);
+        self.jbWarningLabel.frame = CGRectMake(12.0, 10.0, contentW - 24.0, warnH - 20.0);
+        y += warnH + 12.0;
+    } else {
+        self.jbWarningCard.frame = CGRectMake(0, 0, 0, 0);
+    }
+
     CGFloat badgeW = MIN(contentW - 32.0, 270.0);
     self.statusBadge.frame = CGRectMake(startX + (contentW - badgeW) / 2.0, y, badgeW, 32);
     y += 42;
@@ -1017,8 +1046,19 @@ static int query_iokit_battery_percent(BOOL *outCharging) {
 
 - (void)syncFromSystemState {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        const char *ctl = shield_ctl_bin();
+        BOOL hasCtl = (ctl && access(ctl, X_OK) == 0);
+        int rootCode = 1;
+        if (hasCtl) {
+            NSString *rootOut = [run_exec_capture(ctl, @[@"check-root"], &rootCode) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (![rootOut isEqualToString:@"ROOT_OK"]) {
+                rootCode = 1;
+            }
+        }
+        BOOL jbOK = (hasCtl && rootCode == 0);
+
         int code = 0;
-        NSString *out = run_exec_capture(shield_ctl_bin(), @[@"status", @"--detail"], &code);
+        NSString *out = hasCtl ? run_exec_capture(ctl, @[@"status", @"--detail"], &code) : @"";
 
         NSString *mode = @"off";
         NSString *iface = @"en0";
@@ -1050,6 +1090,19 @@ static int query_iokit_battery_percent(BOOL *outCharging) {
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.jbAvailable = jbOK;
+            BOOL wasWarnHidden = self.jbWarningCard.hidden;
+            self.jbWarningCard.hidden = jbOK;
+            self.modeControl.enabled = jbOK;
+            self.purgeButton.enabled = jbOK;
+            self.cleanStorageButton.enabled = jbOK;
+            self.bannerSwitch.enabled = jbOK;
+            self.daemonSwitch.enabled = jbOK;
+            self.cfgBtn.enabled = jbOK;
+            if (wasWarnHidden != self.jbWarningCard.hidden) {
+                [self relayoutUI];
+            }
+
             self.currentGatewayIP = ip;
 
             if (gh.length > 0) {

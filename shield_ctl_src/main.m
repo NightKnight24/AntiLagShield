@@ -1041,6 +1041,11 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
+        if ([action isEqualToString:@"check-root"]) {
+            printf("ROOT_OK\n");
+            return 0;
+        }
+
         if (([action isEqualToString:@"start"] || [action isEqualToString:@"start_daemon"]) && ![arg2 isEqualToString:@"normal"]) {
             NSString *mode = ([arg2 isEqualToString:@"gaming"]) ? @"gaming" : @"streaming";
             int applied = 0, total = 0;

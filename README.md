@@ -2,6 +2,9 @@
 
 **Network Latency & TCP Dynamic Buffer Optimizer for iPadOS & iOS**
 
+> [!IMPORTANT]
+> **Jailbreak only** — this tool requires a jailbroken iPhone or iPad (root access and private Apple entitlements signed via `ldid`). It does **not** work on stock iOS/iPadOS, and no setting will make it work.
+
 [![iOS 12.0 - 18.x](https://img.shields.io/badge/iOS-12.0_--_18.x-00d2f5.svg)](https://github.com/NightKnight24/AntiLagShield)
 [![Architecture](https://img.shields.io/badge/Architecture-arm64_%7C_Rootless_%7C_Rootful-30d158.svg)](https://github.com/NightKnight24/AntiLagShield)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](license.html)
