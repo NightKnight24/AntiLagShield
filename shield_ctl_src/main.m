@@ -703,51 +703,14 @@ static bool set_awdl_up(bool up) {
     return (nowUp == up);
 }
 
+static bool revert_optimizations(void);
+
 static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, GatewayInfo *outGw) {
     NSMutableDictionary *snapshot = load_or_create_snapshot();
     if (!snapshot) {
         if (outApplied) *outApplied = 0;
         if (outTotal) *outTotal = 0;
         return false;
-    }
-
-    GatewayInfo gw = resolve_gateway();
-
-    /* If an old static ARP entry for a different gateway/interface was locked, delete it first */
-    NSDictionary *prevArp = [snapshot[@"ARP"] isKindOfClass:[NSDictionary class]] ? snapshot[@"ARP"] : nil;
-    if (prevArp) {
-        NSString *prevIP = [prevArp[@"IP"] isKindOfClass:[NSString class]] ? prevArp[@"IP"] : @"";
-        NSString *prevIf = [prevArp[@"Interface"] isKindOfClass:[NSString class]] ? prevArp[@"Interface"] : @"";
-        if (prevIP.length > 0 &&
-            (strcmp(prevIP.UTF8String, gw.router_ip) != 0 || strcmp(prevIf.UTF8String, gw.iface) != 0)) {
-            delete_arp_entry(prevIP.UTF8String, prevIf.UTF8String);
-            [snapshot removeObjectForKey:@"ARP"];
-        }
-    }
-
-    /* Lock static ARP entry if gateway IP and MAC were resolved, and verify it actually locked */
-    gw.arp_permanent = false;
-    const char *arp_bin = resolve_tool("/var/jb/usr/sbin/arp", "/usr/sbin/arp", "/sbin/arp");
-    if (arp_bin && gw.router_ip[0] != '\0' && gw.router_mac[0] != '\0') {
-        int code = 0;
-        NSString *ipStr = [NSString stringWithUTF8String:gw.router_ip];
-        NSString *macStr = [NSString stringWithUTF8String:gw.router_mac];
-        NSString *ifStr = [NSString stringWithUTF8String:gw.iface];
-        run_exec_capture(arp_bin, @[@"-s", ipStr, macStr, @"ifscope", ifStr], &code);
-        bool perm = false;
-        char verifyMac[32] = {0};
-        query_arp_table(gw.router_ip, verifyMac, sizeof(verifyMac), &perm);
-        if (code == 0 && perm && strcasecmp(verifyMac, gw.router_mac) == 0) {
-            gw.arp_permanent = true;
-            snapshot[@"ARP"] = @{
-                @"IP": ipStr,
-                @"MAC": macStr,
-                @"Interface": ifStr
-            };
-        } else {
-            fprintf(stderr, "WARNING:ARP lock failed or unverified for %s (%s) on %s (exit=%d, perm=%d)\n",
-                    gw.router_ip, gw.router_mac, gw.iface, code, perm ? 1 : 0);
-        }
     }
 
     bool isGaming = [mode isEqualToString:@"gaming"];
@@ -821,6 +784,65 @@ static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, 
         }
     }
 
+    if (!criticalOk || okCount == 0) {
+        if (okCount > 0) {
+            save_snapshot(snapshot);
+            revert_optimizations();
+            [[NSFileManager defaultManager] removeItemAtPath:kStatePlistPath error:nil];
+            [[NSFileManager defaultManager] removeItemAtPath:kLegacyStatePath error:nil];
+        } else {
+            NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:kStatePlistPath];
+            BOOL wasActive = ([state isKindOfClass:[NSDictionary class]] &&
+                              [state[@"Active"] isKindOfClass:[NSNumber class]] &&
+                              [state[@"Active"] boolValue]);
+            if (!wasActive) {
+                [[NSFileManager defaultManager] removeItemAtPath:kSnapshotPlistPath error:nil];
+            }
+        }
+        if (outApplied) *outApplied = okCount;
+        if (outTotal) *outTotal = totalCount;
+        return false;
+    }
+
+    GatewayInfo gw = resolve_gateway();
+
+    /* If an old static ARP entry for a different gateway/interface was locked, delete it first */
+    NSDictionary *prevArp = [snapshot[@"ARP"] isKindOfClass:[NSDictionary class]] ? snapshot[@"ARP"] : nil;
+    if (prevArp) {
+        NSString *prevIP = [prevArp[@"IP"] isKindOfClass:[NSString class]] ? prevArp[@"IP"] : @"";
+        NSString *prevIf = [prevArp[@"Interface"] isKindOfClass:[NSString class]] ? prevArp[@"Interface"] : @"";
+        if (prevIP.length > 0 &&
+            (strcmp(prevIP.UTF8String, gw.router_ip) != 0 || strcmp(prevIf.UTF8String, gw.iface) != 0)) {
+            delete_arp_entry(prevIP.UTF8String, prevIf.UTF8String);
+            [snapshot removeObjectForKey:@"ARP"];
+        }
+    }
+
+    /* Lock static ARP entry if gateway IP and MAC were resolved, and verify it actually locked */
+    gw.arp_permanent = false;
+    const char *arp_bin = resolve_tool("/var/jb/usr/sbin/arp", "/usr/sbin/arp", "/sbin/arp");
+    if (arp_bin && gw.router_ip[0] != '\0' && gw.router_mac[0] != '\0') {
+        int code = 0;
+        NSString *ipStr = [NSString stringWithUTF8String:gw.router_ip];
+        NSString *macStr = [NSString stringWithUTF8String:gw.router_mac];
+        NSString *ifStr = [NSString stringWithUTF8String:gw.iface];
+        run_exec_capture(arp_bin, @[@"-s", ipStr, macStr, @"ifscope", ifStr], &code);
+        bool perm = false;
+        char verifyMac[32] = {0};
+        query_arp_table(gw.router_ip, verifyMac, sizeof(verifyMac), &perm);
+        if (code == 0 && perm && strcasecmp(verifyMac, gw.router_mac) == 0) {
+            gw.arp_permanent = true;
+            snapshot[@"ARP"] = @{
+                @"IP": ipStr,
+                @"MAC": macStr,
+                @"Interface": ifStr
+            };
+        } else {
+            fprintf(stderr, "WARNING:ARP lock failed or unverified for %s (%s) on %s (exit=%d, perm=%d)\n",
+                    gw.router_ip, gw.router_mac, gw.iface, code, perm ? 1 : 0);
+        }
+    }
+
     adjust_process_priorities_with_snapshot(snapshot);
     save_snapshot(snapshot);
     set_awdl_up(false);
@@ -829,7 +851,7 @@ static bool apply_optimizations(NSString *mode, int *outApplied, int *outTotal, 
     if (outTotal) *outTotal = totalCount;
     if (outGw) *outGw = gw;
 
-    return criticalOk && (okCount > 0);
+    return true;
 }
 
 static bool revert_optimizations(void) {
@@ -1232,7 +1254,13 @@ static int cmd_daemon(NSString *sub, NSString *modeArg) {
 
         int applied = 0, total = 0;
         if (!apply_optimizations(mode, &applied, &total, NULL)) {
-            fprintf(stderr, "ERROR:Failed to apply kernel sysctls\n");
+            if (launchctl_bin && [fm fileExistsAtPath:plistPath]) {
+                int ucode = 0;
+                run_exec_capture(launchctl_bin, @[@"unload", @"-w", plistPath], &ucode);
+            }
+            [fm removeItemAtPath:plistPath error:nil];
+            notify_post(kStateChangedNotify);
+            fprintf(stderr, "ERROR:Failed to apply kernel sysctls; daemon plist removed\n");
             return 1;
         }
         write_state(true, mode);
